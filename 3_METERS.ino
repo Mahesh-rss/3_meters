@@ -4042,8 +4042,8 @@ void blinkLED(int times) {
 /* -------------------------- Encryption - Decryption Methods  -----------------------*/
 
 String initiateEncryption(String plainText) {
-  //return encryptString(plainText, hashedKey, iv);
-  return plainText;
+  return encryptString(plainText, hashedKey, iv);
+  //return plainText;
 }
 
 String initiateDecryption(String encryptedText) {
