@@ -1858,6 +1858,28 @@ bool publishJSY1039Meter(uint16_t deviceId, uint8_t slaveId, const char *meterNa
   return true;
 }
 
+void copySelectedFields(JsonObject dest, JsonObject src, const char *keys[], unsigned keyCount) {
+  for (unsigned i = 0; i < keyCount; i++) {
+    dest[keys[i]] = src[keys[i]];
+  }
+}
+
+bool publishMModeDeviceChunk(JsonDocument &src, JsonObject device, int chunkNo, int totalChunks, const char *keys[], unsigned keyCount) {
+  DynamicJsonDocument chunk(4096);
+  chunk["mac_id"] = src["mac_id"];
+  chunk["info"] = src["info"];
+  chunk["dateTime"] = src["dateTime"];
+  chunk["numberOfDevices"] = src["numberOfDevices"];
+  chunk["chunkNo"] = chunkNo;
+  chunk["totalChunks"] = totalChunks;
+  JsonObject meter = chunk.createNestedArray("devices").createNestedObject();
+  meter["device_id"] = device["device_id"];
+  meter["device_sid"] = device["device_sid"];
+  meter["device_type"] = device["device_type"];
+  copySelectedFields(meter, device, keys, keyCount);
+  return publishReadingChunk(chunk);
+}
+
 bool publishSinglePhaseReadings(JsonDocument &singlePhaseReadings) {
   int count = singlePhaseReadings["devices"].size();
   if (count == 0) {
@@ -1886,7 +1908,54 @@ bool publishSinglePhaseReadings(JsonDocument &singlePhaseReadings) {
     return publishReadingChunk(flat);
   }
 
-  return publishReadingChunk(singlePhaseReadings);
+  const char *phaseKeys[] = {
+    "VR", "VY", "VB", "VRY", "VYB", "VBR", "IR", "IY", "IB",
+    "MAX_VDP_LN", "MAX_VDP_LL", "MAX_VDP_I", "VLN_AVG", "VLL_AVG", "IAVG",
+    "PF", "FREQ", "WT", "VAR", "VA_TOTAL"
+  };
+  const char *energyKeys[] = {
+    "KWHR", "KWHY", "KWHB", "KWH_TOTAL",
+    "VHR", "VHY", "VHB", "IHR", "IHY", "IHB",
+    "HarR3V", "HarY3V", "HarB3V", "HarR3I", "HarY3I", "HarB3I",
+    "HarR5V", "HarY5V", "HarB5V", "HarR5I", "HarY5I", "HarB5I",
+    "HarR7V", "HarY7V", "HarB7V", "HarR7I", "HarY7I", "HarB7I"
+  };
+  const char *singlePhaseKeys[] = {
+    "V", "I", "WT", "PE", "NE", "PF", "FQ"
+  };
+
+  int totalChunks = 0;
+  for (int i = 0; i < count; i++) {
+    int typeCode = singlePhaseReadings["devices"][i]["device_type"];
+    if (typeCode == 3 || typeCode == 4) {
+      totalChunks = totalChunks + 2;
+    } else {
+      totalChunks = totalChunks + 1;
+    }
+  }
+
+  int chunkNo = 0;
+  bool allPublished = true;
+  for (int i = 0; i < count; i++) {
+    JsonObject device = singlePhaseReadings["devices"][i];
+    int typeCode = device["device_type"];
+    if (typeCode == 3 || typeCode == 4) {
+      chunkNo = chunkNo + 1;
+      if (!publishMModeDeviceChunk(singlePhaseReadings, device, chunkNo, totalChunks, phaseKeys, sizeof(phaseKeys) / sizeof(phaseKeys[0]))) {
+        allPublished = false;
+      }
+      chunkNo = chunkNo + 1;
+      if (!publishMModeDeviceChunk(singlePhaseReadings, device, chunkNo, totalChunks, energyKeys, sizeof(energyKeys) / sizeof(energyKeys[0]))) {
+        allPublished = false;
+      }
+    } else {
+      chunkNo = chunkNo + 1;
+      if (!publishMModeDeviceChunk(singlePhaseReadings, device, chunkNo, totalChunks, singlePhaseKeys, sizeof(singlePhaseKeys) / sizeof(singlePhaseKeys[0]))) {
+        allPublished = false;
+      }
+    }
+  }
+  return allPublished;
 }
 
 void readAndPublishParams() {
@@ -3973,8 +4042,8 @@ void blinkLED(int times) {
 /* -------------------------- Encryption - Decryption Methods  -----------------------*/
 
 String initiateEncryption(String plainText) {
-  return encryptString(plainText, hashedKey, iv);
-  //return plainText;
+  //return encryptString(plainText, hashedKey, iv);
+  return plainText;
 }
 
 String initiateDecryption(String encryptedText) {
