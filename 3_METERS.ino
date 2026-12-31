@@ -3140,7 +3140,9 @@ void initiateEEPROMread() {
 
   thresholds["VDPU"] = String(preferences.getString("VDPU"));
   thresholds["IDPU"] = String(preferences.getString("IDPU"));
-  thresholds["deviceType"] = deviceTypes[deviceType];
+  if (meterSetupCount == 1) {
+    thresholds["deviceType"] = deviceTypes[deviceType];
+  }
 
   Serial.println("*****************************************");
   String jsonString;
@@ -3281,6 +3283,25 @@ void performOTA() {
   http.end();
 }
 
+bool isNewerVersion(const String &latest, const String &current) {
+  int latestMajor = 0, latestMinor = 0, latestPatch = 0;
+  int currentMajor = 0, currentMinor = 0, currentPatch = 0;
+
+  int latestParts = sscanf(latest.c_str(), "%d.%d.%d",
+                           &latestMajor, &latestMinor, &latestPatch);
+  int currentParts = sscanf(current.c_str(), "%d.%d.%d",
+                            &currentMajor, &currentMinor, &currentPatch);
+
+  if (latestParts < 2 || currentParts < 2) {
+    Serial.println("Invalid version format. Expected major.minor or major.minor.patch.");
+    return false;
+  }
+
+  if (latestMajor != currentMajor) return latestMajor > currentMajor;
+  if (latestMinor != currentMinor) return latestMinor > currentMinor;
+  return latestPatch > currentPatch;
+}
+
 // Check version from server
 void checkVersion() {
   Serial.println("\nChecking for updates...");
@@ -3290,9 +3311,12 @@ void checkVersion() {
   Serial.print("URL: http://");
   Serial.print(server);
   Serial.println(versionResource);
+  String auth = "max24:max24";
+  String encodedAuth = base64::encode(auth);
 
   http.beginRequest();
   http.get(versionResource);
+  http.sendHeader("Authorization", "Basic " + encodedAuth);
   http.endRequest();
 
   int statusCode = http.responseStatusCode();
@@ -3309,11 +3333,11 @@ void checkVersion() {
     Serial.print("Latest Version: ");
     Serial.println(latestVersion);
 
-    if (latestVersion != currentVersion) {
-      Serial.println("Update available!");
-      performUpdate();  // Start the update process
+    if (isNewerVersion(latestVersion, currentVersion)) {
+      Serial.println("Newer firmware available. Starting OTA...");
+      performUpdate();
     } else {
-      Serial.println("Already running the latest version.");
+      Serial.println("No newer firmware available. OTA skipped.");
     }
   } else {
     Serial.print("Version check failed with status code: ");
@@ -3331,95 +3355,351 @@ void checkVersion() {
   }
 }
 
+bool readOTAHeaders(String &headers) {
+  unsigned long start = millis();
+
+  while (millis() - start < 30000) {
+    while (client.available()) {
+      char c = client.read();
+      headers += c;
+
+      if (headers.endsWith("\r\n\r\n")) {
+        return true;
+      }
+    }
+
+    if (!client.connected() && !client.available()) {
+      break;
+    }
+
+    delay(1);
+  }
+
+  return false;
+}
+
+String getOTAHeader(String headers, String name) {
+  headers.toLowerCase();
+  name.toLowerCase();
+
+  String key = name + ":";
+  int index = headers.indexOf(key);
+
+  if (index < 0) return "";
+
+  int start = index + key.length();
+  int end = headers.indexOf("\r\n", start);
+
+  if (end < 0) return "";
+
+  String value = headers.substring(start, end);
+  value.trim();
+
+  return value;
+}
+
+long getOTAContentLength(String headers) {
+  String value = getOTAHeader(headers, "Content-Length");
+
+  if (value.length() == 0) return -1;
+
+  return value.toInt();
+}
+
+long otaRangeStart(const String &headers) {
+  String range = getOTAHeader(headers, "Content-Range");
+  int marker = range.indexOf("bytes");
+  if (marker < 0) return -1;
+
+  int startPos = range.indexOf(' ', marker);
+  if (startPos < 0) return -1;
+
+  int dash = range.indexOf('-', startPos);
+  if (dash < 0) return -1;
+
+  String startText = range.substring(startPos + 1, dash);
+  startText.trim();
+  if (startText.length() == 0) return -1;
+
+  return startText.toInt();
+}
+
 // Perform OTA update
+
 void performUpdate() {
   Serial.println("\nStarting firmware update...");
   Serial.print("URL: http://");
   Serial.print(server);
   Serial.println(firmwareResource);
 
-  // Set longer timeout for large file download
-  http.setTimeout(30000);  // 30 second timeout
+  client.stop();
+  http.stop();
+  delay(1000);
 
-  http.beginRequest();
-  http.get(firmwareResource);
-  http.endRequest();
+  if (!modem.isGprsConnected()) {
+    Serial.println("GPRS disconnected. OTA cancelled.");
+    blinkLED(1);
+    return;
+  }
 
-  int statusCode = http.responseStatusCode();
-  Serial.print("Status code: ");
-  Serial.println(statusCode);
+  String auth = "max24:max24";
+  String encodedAuth = base64::encode(auth);
 
-  if (statusCode == 200) {
-    int contentLength = http.contentLength();
-    Serial.print("Content length: ");
-    Serial.println(contentLength);
+  const size_t bufferSize = 1460;
+  uint8_t buffer[bufferSize];
 
-    if (contentLength <= 0) {
-      Serial.println("Invalid content length");
-      return;
+  size_t written = 0;
+  size_t totalLength = 0;
+  int lastLoggedProgress = -1;
+  unsigned long downloadStartedAt = millis();
+
+  bool updateStarted = false;
+
+  int retries = 0;
+  const int maxRetries = 30;
+
+  while (retries < maxRetries) {
+
+    if (updateStarted && written == totalLength) {
+      break;
     }
 
-    if (!Update.begin(contentLength)) {
-      Serial.println("Not enough space for update");
-      Serial.println("Update error: " + String(Update.getError()));
-      return;
-    }
+    client.stop();
+    delay(500);
 
-    Serial.println("Starting update...");
+    if (!modem.isGprsConnected()) {
+      Serial.println("GPRS disconnected. Reconnecting...");
 
-    // Use a larger buffer for faster updates
-    const size_t bufferSize = 1024;  // 1KB buffer
-    uint8_t buffer[bufferSize];
-    size_t written = 0;
-    size_t lastProgress = 0;
-
-    while (written < contentLength) {
-      // Calculate and show progress
-      int progress = (written * 100) / contentLength;
-      if (progress != lastProgress) {
-        Serial.print("Progress: ");
-        Serial.print(progress);
-        Serial.println("%");
-        lastProgress = progress;
+      if (!modem.gprsConnect(apn)) {
+        retries++;
+        delay(3000);
+        continue;
       }
+    }
 
-      // Read a chunk of data
-      size_t bytesToRead = min(bufferSize, (size_t)(contentLength - written));
-      size_t bytesRead = http.readBytes((char *)buffer, bytesToRead);
+    Serial.print("Connecting to OTA server. Resume position: ");
+    Serial.println(written);
+    size_t writtenBefore = written;
 
-      if (bytesRead > 0) {
-        // Write the chunk to update
-        size_t bytesWritten = Update.write(buffer, bytesRead);
-        if (bytesWritten == bytesRead) {
-          written += bytesWritten;
-        } else {
-          Serial.println("Error writing to update");
-          Update.abort();
+    if (!client.connect(server, port)) {
+      Serial.println("TCP connection failed.");
+      retries++;
+      delay(2000);
+      continue;
+    }
+
+    client.print(String("GET ") + firmwareResource + " HTTP/1.1\r\n");
+    client.print(String("Host: ") + server + ":" + String(port) + "\r\n");
+    client.print("Authorization: Basic " + encodedAuth + "\r\n");
+    client.print("Accept-Encoding: identity\r\n");
+
+    if (written > 0) {
+      client.print("Range: bytes=");
+      client.print(written);
+      client.print("-\r\n");
+
+      Serial.print("Requesting remaining bytes from: ");
+      Serial.println(written);
+    }
+
+    client.print("Connection: close\r\n\r\n");
+
+    String headers = "";
+
+    if (!readOTAHeaders(headers)) {
+      Serial.println("HTTP header timeout.");
+      client.stop();
+      retries++;
+      delay(2000);
+      continue;
+    }
+
+    int statusEnd = headers.indexOf('\r');
+
+    if (statusEnd < 0) {
+      Serial.println("Invalid HTTP status line.");
+      client.stop();
+      retries++;
+      delay(2000);
+      continue;
+    }
+
+    String statusLine = headers.substring(0, statusEnd);
+    long responseLength = getOTAContentLength(headers);
+
+    Serial.print("HTTP response: ");
+    Serial.println(statusLine);
+
+    size_t skipRemaining = 0;
+    bool responseOk = false;
+
+    if (!updateStarted) {
+
+      if (statusLine.indexOf(" 200 ") >= 0 && responseLength > 0) {
+        totalLength = responseLength;
+
+        Serial.print("Firmware size: ");
+        Serial.println(totalLength);
+
+        if (!Update.begin(totalLength)) {
+          Serial.print("Update begin failed: ");
+          Serial.println(Update.getError());
+
+          client.stop();
+          blinkLED(1);
           return;
         }
+
+        updateStarted = true;
+        responseOk = true;
+        Serial.println("OTA partition initialized.");
+      }
+
+    } else if (statusLine.indexOf(" 206 ") >= 0 && responseLength == (long)(totalLength - written) && otaRangeStart(headers) == (long)written) {
+
+      responseOk = true;
+      Serial.println("Resume response verified.");
+
+    } else if (statusLine.indexOf(" 200 ") >= 0 && responseLength == (long)totalLength) {
+
+      // Server ignored Range and sent the whole image again.
+      skipRemaining = written;
+      responseOk = true;
+      Serial.println("Server sent the full file. Skipping bytes already written.");
+    }
+
+    if (!responseOk) {
+      Serial.println("Unexpected HTTP response. Retrying.");
+      client.stop();
+      retries++;
+      delay(2000);
+      continue;
+    }
+
+    size_t skipAtStart = skipRemaining;
+    unsigned long dataTimer = millis();
+
+    while (written < totalLength) {
+
+      size_t toRead = min(bufferSize, totalLength - written + skipRemaining);
+      int bytesRead = client.read(buffer, toRead);
+
+      if (bytesRead > 0) {
+        int offset = 0;
+        int usable = bytesRead;
+
+        if (skipRemaining > 0) {
+          size_t skipNow = min(skipRemaining, (size_t)bytesRead);
+          skipRemaining -= skipNow;
+          offset = skipNow;
+          usable = bytesRead - (int)skipNow;
+        }
+
+        if (usable > 0) {
+          size_t bytesWritten = Update.write(buffer + offset, usable);
+
+          if (bytesWritten != (size_t)usable) {
+            Serial.println("Firmware flash write failed.");
+
+            Serial.print("Update error: ");
+            Serial.println(Update.getError());
+
+            Update.abort();
+            client.stop();
+            blinkLED(1);
+            return;
+          }
+
+          written += bytesWritten;
+        }
+
+        dataTimer = millis();
+
+        int progress = (written * 100) / totalLength;
+        if (progress != lastLoggedProgress) {
+          lastLoggedProgress = progress;
+          unsigned long elapsed = millis() - downloadStartedAt;
+          float kbps = elapsed > 0 ? (written / 1024.0f) / (elapsed / 1000.0f) : 0;
+
+          Serial.printf(
+            "OTA Progress: %d%% (%u/%u bytes, %.1f KB/s)\n",
+            progress,
+            (unsigned int)written,
+            (unsigned int)totalLength,
+            kbps);
+        }
+
       } else {
-        delay(100);  // Wait a bit if no data
+
+        if (!client.connected()) {
+          Serial.println("TCP connection closed. Resume required.");
+          break;
+        }
+
+        if (millis() - dataTimer > 20000) {
+          Serial.println("Download stalled. Resume required.");
+          break;
+        }
+
+        delay(5);
       }
     }
 
-    if (written == contentLength && Update.end()) {
-      Serial.println("Update successful! Restarting...");
-      ESP.restart();
-    } else {
-      Serial.println("Update failed!");
-      Serial.print("Error: ");
-      Serial.println(Update.getError());
-      Serial.print("Written: ");
-      Serial.print(written);
-      Serial.print(" of ");
-      Serial.println(contentLength);
+    client.stop();
+
+    if (written < totalLength) {
+      size_t consumed = (written - writtenBefore) + (skipAtStart - skipRemaining);
+
+      if (consumed == 0) {
+        retries++;
+        Serial.print("Reconnect attempt: ");
+        Serial.print(retries);
+        Serial.print("/");
+        Serial.println(maxRetries);
+      } else {
+        retries = 0;
+        Serial.println("Link dropped after progress. Resuming.");
+      }
+
+      delay(2000);
     }
+  }
+
+  client.stop();
+
+  if (!updateStarted || written != totalLength) {
+    Serial.println("OTA download failed.");
+
+    Serial.print("Received: ");
+    Serial.print(written);
+    Serial.print("/");
+    Serial.println(totalLength);
+
+    if (updateStarted) {
+      Update.abort();
+    }
+
+    blinkLED(1);
+    return;
+  }
+
+  Serial.println("Firmware download completed: 100%");
+
+  if (Update.end()) {
+    Serial.println("OTA UPDATE SUCCESS!");
+    Serial.println("Restarting ESP32...");
+
+    blinkLED(3);
+    ESP.restart();
+    
   } else {
-    Serial.print("Failed to download firmware. Status code: ");
-    Serial.println(statusCode);
+    Serial.print("OTA FINALIZATION ERROR: ");
+    Serial.println(Update.getError());
+
+    Update.abort();
+    blinkLED(1);
   }
 }
-
 /**********************************************  SD-Card Functions ***************************************************/
 // Function to check if SD card is present and accessible
 bool isSDCardAccessible() {
@@ -3676,14 +3956,21 @@ void deleteOldLogFiles(fs::FS &fs, const char *dirPath, const char *currentDateT
 }
 /**********************************************  ----------------- ***************************************************/
 /**********************************************  < SMS-Functions > ***************************************************/
-
+void blinkLED(int times) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(statusLED, LOW);
+    delay(200);
+    digitalWrite(statusLED, HIGH);
+    delay(200);
+  }
+}
 /**********************************************  ----------------- ***************************************************/
 /**********************************************  ----------------- ***************************************************/
 /* -------------------------- Encryption - Decryption Methods  -----------------------*/
 
 String initiateEncryption(String plainText) {
-  //return encryptString(plainText, hashedKey, iv);
-  return plainText;
+  return encryptString(plainText, hashedKey, iv);
+  //return plainText;
 }
 
 String initiateDecryption(String encryptedText) {
